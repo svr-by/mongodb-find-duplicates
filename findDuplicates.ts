@@ -1,7 +1,34 @@
 import * as dotenv from 'dotenv';
-import { MongoClient, Document } from 'mongodb';
+import { MongoClient, Document, ObjectId } from 'mongodb';
 import { createLoggerFunc } from './services/logger';
 dotenv.config();
+
+interface IHistory extends Document {
+  _id: ObjectId;
+  companyRef: ObjectId;
+  productRef: ObjectId;
+  invoiceId?: string;
+  batchNumber?: string;
+  logs: IHistoryLog[];
+}
+
+interface IHistoryLog {
+  action: string;
+  actionId?: string;
+  actionTime: number;
+  employeeName: string;
+  storageName?: string;
+  senderName?: string;
+  recipientName?: string;
+  size?: string;
+  remainingQty?: number;
+}
+
+interface IGroup {
+  _id: Record<string, string>;
+  count: number;
+  docs: IHistory[];
+}
 
 const MONGO_URI = process.env.MONGO_URI;
 const DB_NAME = process.env.DB_NAME;
@@ -11,8 +38,8 @@ const FIELDS_TO_MATCH = ['companyRef', 'productRef', 'invoiceId', 'batchNumber']
 
 async function main(): Promise<void> {
   if (!MONGO_URI || !DB_NAME) {
-    console.log('⚠️ Missing required environment variables!');
-    return;
+    console.error('⚠️ Missing required environment variables!');
+    process.exit(1);
   }
 
   const logger = createLoggerFunc();
@@ -26,8 +53,6 @@ async function main(): Promise<void> {
     await client.connect();
     console.log('✅ Successfully connect to DB!');
 
-    // await logger('test');
-
     const db = client.db(DB_NAME);
     const collection = db.collection(COLLECTION_NAME);
 
@@ -37,13 +62,13 @@ async function main(): Promise<void> {
       groupFields[field] = `$${field}`;
     });
 
-    const pipeline: Document[] = [
+    const pipeline = [
       {
         // Группируем по выбранным полям
         $group: {
           _id: groupFields,
           count: { $sum: 1 },
-          ids: { $push: '$_id' }, // Сохраняем ID всех найденных дублей
+          docs: { $push: '$$ROOT' },
         },
       },
       {
@@ -59,29 +84,70 @@ async function main(): Promise<void> {
     ];
 
     console.log('⏳ Aggregation of documents into groups...');
-    const duplicates = await collection.aggregate(pipeline).toArray();
+    const duplicates = await collection.aggregate<IGroup>(pipeline).toArray();
 
     console.log(`🔍 Duplicate groups found: ${duplicates.length}`);
 
+    const deleteIds: ObjectId[] = [];
+    const updateDocs: IHistory[] = [];
+
     if (duplicates.length !== 0) {
-      let record = `--- Коллекция ${COLLECTION_NAME.toUpperCase()} ---\n`;
-      record += `Количество групп: ${duplicates.length}\n`
+      await logger(
+        `--- Коллекция ${COLLECTION_NAME.toUpperCase()} ---\nКоличество групп: ${duplicates.length}\n`,
+      );
 
-      duplicates.forEach((doc, index) => {
-        record += `\nГруппа ${index + 1}\n`
-        record += `Поля: ${JSON.stringify(doc._id)}\n`
-        record += `Количество: ${doc.count}\n`
-        record += `ID документов:\n  ${doc.ids.join('\n  ')}\n`
-      });
+      for (let i = 0; i < duplicates.length; i++) {
+        const group = duplicates[i];
+        let record = `Группа ${i + 1}\n`;
+        record += `Поля: ${JSON.stringify(group._id)}\n`;
+        record += `Количество: ${group.count}\n`;
 
-      await logger(record);
+        const sortedDocs = group.docs.sort(
+          (a, b) => a._id.getTimestamp().getTime() - b._id.getTimestamp().getTime(),
+        );
+
+        record += `Документы:\n${group.docs.map((d) => `  ${JSON.stringify({ id: d._id.toString(), logsLength: d.logs.length })}`).join('\n')}\n`;
+
+        const [original, ...toDelete] = sortedDocs;
+
+        original.logs.push(...toDelete.map((h) => h.logs).flat());
+
+        record += `Сохранить: ${JSON.stringify({ id: original._id.toString(), logsLength: original.logs.length })}\n`;
+        record += `Удалить:\n  ${toDelete.map((d) => d._id.toString()).join('\n  ')}\n`;
+
+        await logger(record);
+
+        deleteIds.push(...toDelete.map((d) => d._id));
+        updateDocs.push(original);
+      }
+
+      const operations = updateDocs.map((d) => ({
+        updateOne: {
+          filter: { _id: d._id },
+          update: { $set: { logs: d.logs.sort((a, b) => a.actionTime - b.actionTime) } },
+        },
+      }));
+
+      const updateResult = await collection.bulkWrite(operations);
+      const deleteResult = await collection.deleteMany({ _id: { $in: deleteIds } });
+
+      console.log(
+        `✅ Updated docs: ${updateResult.modifiedCount}, deleted docs: ${deleteResult.deletedCount}`,
+      );
+      await logger(
+        `Обновлено документов: ${updateResult.modifiedCount}\nУдалено документов: ${deleteResult.deletedCount}`,
+      );
     }
   } catch (error) {
     console.error('❌ Error:', error);
   } finally {
     console.log('⏳ Closing DB connection...');
-    await client.close();
-    console.log('✅ Connection closed.');
+    try {
+      await client.close();
+      console.log('✅ Connection closed.');
+    } catch (closeError) {
+      console.error('❌ Error closing DB connection:', closeError);
+    }
   }
 }
 
